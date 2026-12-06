@@ -69,7 +69,7 @@ async def main():
     print(f"  result: {res}")
     if netuid is None:
         print("  could not read netuid from result; inspect manually.")
-        netuid = int(input("enter netuid: "))
+        netuid = int(sys.argv[1]) if len(sys.argv) > 1 else 0
 
     print(f"== 4. register hotkeys to netuid {netuid} ==")
     for role, w in wallets.items():

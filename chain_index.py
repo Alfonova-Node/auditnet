@@ -30,7 +30,7 @@ CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
 class ChainIndex:
     def __init__(self, db_path: str, keep_epochs: int = 720):
         os.makedirs(os.path.dirname(db_path), exist_ok=True)
-        self.db = sqlite3.connect(db_path)
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.executescript(SCHEMA)
         self.keep_epochs = keep_epochs
 
@@ -99,18 +99,30 @@ class ChainIndex:
 
     # ------------------------------------------------------------ live pull
 
-    def pull_snapshot(self, subtensor, netuid: int) -> None:
-        """Snapshot current state from a live subtensor connection.
+    async def pull_snapshot(self, client, netuid: int) -> None:
+        """Snapshot current state from a live bittensor Client connection.
 
         epoch = current block // tempo — stable, monotonic, deterministic.
+        (v11.3.8: chain-intents Client; reads via client._substrate/metag raph)
         """
-        block = subtensor.get_current_block()
+        block = await client._substrate.block_number()
         epoch = block // 360  # standard tempo
         try:
-            weights = subtensor.weights(netuid=netuid)
+            mg = await client.subnets.metagraph(netuid=netuid)
+            weights = []
+            wm = getattr(mg, "weights", None)
+            hot = []
+            for i, n in enumerate(mg.neurons or []):
+                d = n.__dict__ if not isinstance(n, dict) else n
+                hot.append(d.get("hotkey"))
+            if wm is not None and hot:
+                wv = wm.tolist() if hasattr(wm, "tolist") else wm
+                for hk, row in zip(hot, wv):
+                    if hk:
+                        weights.append((hk, list(row)))
         except Exception:
             weights = []
-        rows = [(hk, [float(x) for _uid, x in w]) for hk, w in weights]
+        rows = [(hk, [float(x) for x in w]) for hk, w in weights]
         if rows:
             hks = [r[0] for r in rows]
             maxlen = max(len(r[1]) for r in rows) or 1
