@@ -49,3 +49,29 @@ venv/bin/btcli s create --subtensor.network test --wallet.name v --wallet.hotkey
 ## License
 
 MIT
+
+
+## Architecture (bittensor SDK 11.x)
+
+The 2026 SDK is chain-intents only — it does not implement the neuron
+networking layer. AuditNet brings its own:
+
+- `transport.py` — signed HTTP envelope (hotkey + nonce + signature,
+  replay-guarded). Every message between neurons is authenticated.
+- `chain_client.py` — wrapper over `bittensor.Client` (intents:
+  `RegisterSubnet`, `ServeAxon`, `SetWeights`).
+- `neurons/` — miner serves `/audit`; validator commits tasks, queries
+  axons, recomputes ground truth, sets weights.
+- `scripts/setup_testnet.py` — wallets + subnet registration on testnet.
+- `scripts/simulate.py` — full local simulation: honest / silent / cheater
+  miners scored by the pinned-detector ground truth.
+
+## Status
+
+- [x] Mechanism design (`docs/DESIGN.md`)
+- [x] Detectors v1.0.0 (weight copy, Sybil, emission anomaly) + tests
+- [x] Neurons (miner + validator) on 11.x intent stack
+- [x] Local end-to-end simulation
+- [ ] Testnet deployment (needs 1 TAO testnet for subnet creation)
+- [ ] Adversarial simulation suite (Milestone 3)
+- [ ] Demo video + pitch
