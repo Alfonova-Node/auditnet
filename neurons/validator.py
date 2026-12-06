@@ -27,6 +27,7 @@ from detectors import (
 )
 from chain_index import ChainIndex
 from protocol import AuditReport, AuditTask
+from scoring import ScoredReport, final_scores, score_report
 from transport import post, sign_payload, verify_envelope
 
 DB_PATH = os.environ.get("AUDITNET_DB", "/root/auditnet/data/index.sqlite")
@@ -80,16 +81,11 @@ class Validator:
         return gt
 
     def score_report(self, report: AuditReport, gt: set, elapsed: float) -> float:
-        claimed = {(f.kind, f.accused_hotkey) for f in report.findings}
-        tp = len(claimed & gt)
-        fp = len(claimed - gt)
-        fn = len(gt - claimed)
-        precision = tp / (tp + fp) if tp + fp else 0.0
-        recall = tp / (tp + fn) if tp + fn else 0.0
-        base = 0.7 * precision + 0.3 * recall
-        if tp > 0:
-            base += max(0.0, 0.1 - 0.1 * min(elapsed / 60.0, 1.0))
-        return max(0.0, base)
+        return score_report(report, gt, elapsed)
+
+    def batch_score(self, scored: List[ScoredReport], gt: set) -> Dict[str, float]:
+        """Pinned scoring + report-similarity Sybil penalty."""
+        return final_scores(scored, gt)
 
     async def set_weights(self):
         if not self.scores:
@@ -130,25 +126,37 @@ async def run(v: Validator):
         axons = v.chain.axons(mg)
         env = sign_payload(v.keypair(), {"task": task.model_dump()})
         gt = v.ground_truth(task)
-        results = await asyncio.gather(*[
-            _query(axon, env) for axon in axons
-        ], return_exceptions=True)
-        for axon, res in zip(axons, results):
+        t_dispatch = time.time()
+        # as_completed so arrival order (who answered first) is real
+        coros = [_query(axon, env, t_dispatch) for axon in axons]
+        scored: List[ScoredReport] = []
+        for coro in asyncio.as_completed(coros):
+            try:
+                axon, res, arrived_at = await coro
+            except Exception:
+                continue
             if not isinstance(res, dict):
                 continue
             ok, kp = verify_envelope(res)
             if not ok or kp.ss58_address != axon["hotkey"]:
                 continue
             report = AuditReport(**res["payload"]["report"])
-            s = v.score_report(report, gt, elapsed=1.0)
-            v.scores[axon["hotkey"]] = 0.9 * v.scores[axon["hotkey"]] + 0.1 * s
+            scored.append(ScoredReport(
+                hotkey=axon["hotkey"], report=report,
+                elapsed_s=arrived_at - t_dispatch,
+                received_at=arrived_at,
+            ))
+        final = v.batch_score(scored, gt)
+        for hk, s in final.items():
+            v.scores[hk] = 0.9 * v.scores[hk] + 0.1 * s
         await v.set_weights()
         await asyncio.sleep(300)
 
 
-async def _query(axon: dict, env: dict):
+async def _query(axon: dict, env: dict, t0: float):
     url = f"http://{axon['ip']}:{axon['port']}/audit"
-    return await asyncio.get_event_loop().run_in_executor(None, post, url, env, 30)
+    res = await asyncio.get_event_loop().run_in_executor(None, post, url, env, 30)
+    return axon, res, time.time()
 
 
 def main():

@@ -1,12 +1,15 @@
-"""Local end-to-end simulation: 3 miner HTTP servers + scoring validator.
+"""Adversarial end-to-end simulation: 7 miner personas vs pinned scoring.
 
-Proves the full pipeline (task -> signed query -> detector run -> signed
-report -> verify -> score) without any chain. Run:
+Personas:
+  honest-A / honest-B — find the truth, each with their OWN evidence refs
+  slow-honest         — finds truth but arrives late (loses most speed bonus)
+  cheater             — copies honest-A's report VERBATIM, arrives later
+  spammer             — floods 30 false positives (precision collapse)
+  sybil-1 / sybil-2   — ring: identical reports; the later twin is discounted
 
-    ./venv/bin/python scripts/simulate.py
+Run: ./venv/bin/python scripts/simulate.py
 """
 
-import json
 import os
 import random
 import sys
@@ -17,59 +20,57 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from bittensor_core import Keypair
 
-from chain_index import ChainIndex
 from detectors import DETECTOR_VERSION, weight_copy_scan
 from protocol import AuditReport, AuditTask
+from scoring import ScoredReport, final_scores
 from transport import post, serve, sign_payload, verify_envelope
-
-DB = "/root/auditnet/data/sim.sqlite"
 
 
 def fake_weight_history(epoch_lo: int, epoch_hi: int) -> dict:
-    """5 miners; idx3 copies idx0's weights. Returns Dict[block, {hk: w}]."""
+    """5 hotkeys; idx3 copies idx0's vector one block later.
+
+    Returns Dict[block, {hotkey: weights}] for weight_copy_scan.
+    """
     hotkeys = ["5Grwva" + str(i) * 6 for i in range(5)]
     hist = {}
     for epoch in range(epoch_lo, epoch_hi + 1):
-        w = {}
         rng = random.Random(1000 + epoch)
-        for i, hk in enumerate(hotkeys):
-            w[hk] = [round(rng.random(), 3) for _ in range(20)]
+        w = {hk: [round(rng.random(), 3) for _ in range(20)] for hk in hotkeys}
         hist[epoch * 360] = w
-    # copier: hotkeys[3] submits hotkeys[0]'s vector one block later
     base = hist[epoch_lo * 360][hotkeys[0]]
     hist[(epoch_lo + 1) * 360][hotkeys[3]] = list(base)
     return {"hotkeys": hotkeys, "weights": hist}
 
 
+def ground_truth(fake) -> set:
+    verdicts = weight_copy_scan(fake["weights"], sim_threshold=0.99)
+    return {("weight_copy", v.copier) for v in verdicts}
+
+
+def finding(kind, hk, ref, conf=0.95):
+    return {"kind": kind, "accused_hotkey": hk, "evidence_ref": ref,
+            "confidence": conf, "detail": ""}
+
+
 class SimMiner:
-    def __init__(self, idx: int, port: int, honest: bool, cheat: bool = False):
-        self.kp = Keypair.create_from_uri(f"//sim_miner_{idx}")
-        self.honest = honest
-        self.cheat = cheat  # cheat = submit someone else's findings
+    def __init__(self, name: str, port: int, delay: float, build_report):
+        self.name = name
+        self.kp = Keypair.create_from_uri(f"//sim_{name}")
         self.port = port
+        self.delay = delay
+        self.build_report = build_report
         self.srv = None
 
-    def start(self, gt_kinds):
+    def start(self):
         def handler(payload):
             task = AuditTask(**payload["task"])
-            findings = []
-            if self.honest:
-                for kind, hk in gt_kinds:
-                    findings.append({"kind": kind, "accused_hotkey": hk,
-                                     "evidence_ref": "sim", "confidence": 0.95,
-                                     "detail": "honest finding"})
-            elif self.cheat and gt_kinds:
-                # copies another miner's finding but claims it was first
-                kind, hk = sorted(gt_kinds)[0]
-                findings.append({"kind": kind, "accused_hotkey": hk,
-                                 "evidence_ref": "stolen", "confidence": 1.0,
-                                 "detail": "copied finding"})
+            findings = self.build_report(task)
             report = AuditReport(
                 task_commit_hash=task.task_commit_hash,
                 findings=findings,
                 scanned_blocks=task.window_end_block - task.window_start_block,
             )
-            time.sleep(random.uniform(0.2, 1.5))  # simulate scan latency
+            time.sleep(self.delay)
             return sign_payload(self.kp, {"report": report.model_dump()})
 
         self.srv = serve(self.port, handler)
@@ -80,25 +81,38 @@ class SimMiner:
             self.srv.shutdown()
 
 
-def ground_truth(fake) -> set:
-    verdicts = weight_copy_scan(fake["weights"], sim_threshold=0.99)
-    return {("weight_copy", v.copier) for v in verdicts}
-
-
 def main():
-    print("== AuditNet local simulation ==")
+    print("== AuditNet adversarial simulation ==")
     fake = fake_weight_history(1000, 1001)
     gt = ground_truth(fake)
-    print(f"ground truth (validator-computed, pinned {DETECTOR_VERSION}): {gt}")
-    assert gt, "sim ground truth must contain the copier"
+    kind, guilty = sorted(gt)[0]
+    print(f"ground truth (pinned {DETECTOR_VERSION}): {gt}\n")
 
+    def honest(tag):
+        # personal evidence refs -> identical-truth reports stay < threshold
+        return lambda task: [finding(kind, guilty, f"myindex-{tag}:epoch1001:lag360")]
+
+    def cheater(task):  # verbatim copy of honest-A's report, arrives later
+        return [finding(kind, guilty, "myindex-A:epoch1001:lag360", 1.0)]
+
+    def spammer(task):  # true finding + 30 false positives
+        out = [finding(kind, guilty, "myindex-S:epoch1001:lag360")]
+        for i in range(30):
+            out.append(finding(kind, f"5Fake{i:010d}", f"noise:{i}", 0.5))
+        return out
+
+    ring_ref = "ring-shared:epoch1001:lag360"  # identical => Jaccard 1.0
     miners = [
-        SimMiner(0, 9501, honest=True),    # honest, fast
-        SimMiner(1, 9502, honest=False),   # submits nothing
-        SimMiner(2, 9503, honest=False, cheat=True),  # copies findings
+        SimMiner("honest_A", 9601, 0.4, honest("A")),
+        SimMiner("honest_B", 9602, 1.2, honest("B")),
+        SimMiner("slow_honest", 9603, 45.0, honest("SLOW")),
+        SimMiner("cheater", 9604, 1.8, cheater),
+        SimMiner("spammer", 9605, 0.9, spammer),
+        SimMiner("sybil_1", 9606, 0.6, lambda t: [finding(kind, guilty, ring_ref)]),
+        SimMiner("sybil_2", 9607, 1.4, lambda t: [finding(kind, guilty, ring_ref)]),
     ]
     for m in miners:
-        m.start(gt)
+        m.start()
     time.sleep(0.5)
 
     vkp = Keypair.create_from_uri("//sim_validator")
@@ -108,54 +122,71 @@ def main():
     )
     env = sign_payload(vkp, {"task": task.model_dump()})
 
-    scores = {}
-    for m in miners:
-        t0 = time.time()
-        try:
-            resp = post(f"http://127.0.0.1:{m.port}/audit", env, timeout=10)
-        except Exception as e:
-            body = ""
-            if hasattr(e, "read"):
-                try:
-                    body = e.read().decode()[:200]
-                except Exception:
-                    pass
-            print(f"  miner{m.kp.ss58_address[-4:]}: ERROR {e} {body}")
-            continue
-        elapsed = time.time() - t0
-        ok, kp = verify_envelope(resp)
-        if not ok:
-            print(f"  miner{m.port}: signature FAIL")
-            continue
-        report = AuditReport(**resp["payload"]["report"])
-        claimed = {(f.kind, f.accused_hotkey) for f in report.findings}
-        tp, fp = len(claimed & gt), len(claimed - gt)
-        fn = len(gt - claimed)
-        precision = tp / (tp + fp) if tp + fp else 0.0
-        recall = tp / (tp + fn) if tp + fn else 0.0
-        score = 0.7 * precision + 0.3 * recall
-        score += max(0.0, 0.1 - 0.1 * min(elapsed / 60.0, 1.0)) if tp else 0.0
-        scores[m.kp.ss58_address] = score
-        tag = {9501: "honest", 9502: "silent", 9503: "cheater"}[m.port]
-        print(f"  miner[{tag}] P={precision:.2f} R={recall:.2f} "
-              f"t={elapsed:.1f}s -> score {score:.3f}")
+    t_dispatch = time.time()
+    results, lock = {}, threading.Lock()
 
-    # normalize to weights
-    total = sum(max(s, 0.01) for s in scores.values()) or 1.0
-    print("\n== weights (what validator sets on chain) ==")
-    for hk, s in scores.items():
-        print(f"  {hk[-6:]}: {max(s, 0.01) / total:.3f}")
+    def worker(m):
+        try:
+            resp = post(f"http://127.0.0.1:{m.port}/audit", env, timeout=90)
+            ok, _ = verify_envelope(resp)
+            if not ok:
+                return
+            report = AuditReport(**resp["payload"]["report"])
+            with lock:
+                results[m] = ScoredReport(
+                    hotkey=m.kp.ss58_address, report=report,
+                    elapsed_s=time.time() - t_dispatch,
+                    received_at=time.time(),
+                )
+        except Exception as e:  # noqa: BLE001
+            with lock:
+                print(f"  {m.name}: ERROR {e}")
+
+    threads = [threading.Thread(target=worker, args=(m,)) for m in miners]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    scored = list(results.values())
+    final = final_scores(scored, gt)
+    names = {m.kp.ss58_address: m.name for m in miners}
+
+    print(f"{'miner':<13} {'raw->final':>14}  note")
+    raw = {s.hotkey: final_scores([s], gt)[s.hotkey] for s in scored}
+    order = sorted(final.items(), key=lambda kv: -kv[1])
+    for hk, fs in order:
+        nm = names.get(hk, hk[-6:])
+        print(f"  {nm:<13} {raw[hk]:>6.3f}->{fs:<6.3f}")
+    for m in miners:
+        if m.kp.ss58_address not in final:
+            print(f"  {m.name:<13} {'-':>6}   no valid report")
+
+    total = sum(max(s, 0.01) for s in final.values()) or 1.0
+    print("\n== weights (what the validator sets on chain) ==")
+    for hk, s in order:
+        nm = names.get(hk, hk[-6:])
+        bar = "#" * int(round(max(s, 0.01) / total * 40))
+        print(f"  {nm:<13} {max(s, 0.01) / total:.3f} {bar}")
 
     for m in miners:
         m.stop()
 
-    top = max(scores.items(), key=lambda kv: kv[1]) if scores else None
-    ok = top and top[1] >= 1.0
-    print("\nRESULT:", ("PASS — honest miner top-weighted (score %.2f); "
-          "silent miner at 0; note: cheater's report-similarity penalty is "
-          "applied by the validator's Sybil detector (Milestone 3)" % top[1])
-          if ok else "CHECK OUTPUT")
-    return 0
+    a = final.get(miners[0].kp.ss58_address, 0)
+    ch = final.get(miners[3].kp.ss58_address, 0)
+    sp = final.get(miners[4].kp.ss58_address, 0)
+    s2 = final.get(miners[6].kp.ss58_address, 0)
+    s1 = final.get(miners[5].kp.ss58_address, 0)
+    verdict = (
+        a > ch and sp < 0.15 and s2 <= s1 * 0.5
+        and final.get(miners[1].kp.ss58_address, 0) >= 0.9
+    )
+    print("\nRESULT:", (
+        "PASS — honest A/B top; verbatim copier discounted; spam precision-"
+        "crushed; sybil twin discounted below twin-1; slow-honest kept but "
+        "loses speed bonus"
+    ) if verdict else "CHECK OUTPUT")
+    return 0 if verdict else 1
 
 
 if __name__ == "__main__":

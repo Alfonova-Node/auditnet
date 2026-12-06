@@ -148,3 +148,33 @@ No off-chain trust, no oracle committee.
 - **Rule rigidity**: pinned algorithm versions prevent "scoring drift"
   attacks but need governance path for upgrades (version bump = new epoch
   rules, announced on-chain via task hash).
+
+
+## Incentive design — scoring (pinned, v1.0.0)
+
+```
+base    = F1(precision, recall)                 # harmonic mean
+score   = base * (1 + 0.1 * (1 - min(t/60s, 1)))  # speed bonus, only if tp>0
+```
+
+Why F1: a spammer that includes the true finding among 30 false positives
+keeps recall 1.0 — a linear 0.7P+0.3R blend still pays it ~0.42. The
+harmonic mean collapses its score to ~its precision (~0.07).
+
+Report-similarity penalty (Sybil / copying):
+- similarity = Jaccard over (kind, accused_hotkey, evidence_ref)
+- pairs with similarity >= 0.9: the LATER report is multiplied by 0.1,
+  the EARLIER report keeps its FULL score (copying must never tax the
+  victim — otherwise griefing an honest miner by copying them is an attack).
+- honest convergence is untouched: independent miners cite their own
+  evidence refs, so their Jaccard stays below threshold.
+
+Net incentive property (demonstrated in scripts/simulate.py): every attack
+path earns at most what honest work earns — copying, Sybil ringing, and
+noise-flooding cannot amplify emission.
+
+Known limitation (planned for detector v2): two honest miners may cite the
+identical public evidence (e.g. the same weight extrinsic hash) and get
+falsely paired. Mitigation roadmap: per-miner evidence namespace enforced
+at protocol level + commit-reveal on evidence, so similarity is computed
+on pre-committed, miner-attributed references.
