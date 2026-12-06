@@ -1,8 +1,11 @@
-"""AuditNet protocol: synapse definitions for audit tasks and reports."""
+"""AuditNet protocol: message schemas for audit tasks and reports.
+
+2026 stack: plain pydantic models transported over signed HTTP
+(transport.py) instead of legacy Synapse base classes.
+"""
 
 from typing import List, Optional
 
-from bittensor import Synapse
 from pydantic import BaseModel, Field
 
 
@@ -16,7 +19,7 @@ class Finding(BaseModel):
     detail: str = Field("", description="short human-readable justification")
 
 
-class AuditTask(Synapse):
+class AuditTask(BaseModel):
     """Validator → Miner: an audit job for a target subnet/window."""
 
     target_netuid: int = Field(..., description="NetUID of the subnet under audit")
@@ -35,7 +38,7 @@ class AuditTask(Synapse):
     detect_emission_anomaly: bool = Field(True)
 
 
-class AuditReport(Synapse):
+class AuditReport(BaseModel):
     """Miner → Validator: findings for an audit task."""
 
     task_commit_hash: Optional[str] = Field(None)
