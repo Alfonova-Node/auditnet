@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>AuditNet Demo</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#0a0e14; color:#e6e9ef; font-family:'DejaVu Sans',monospace; overflow:hidden; }
+  .slide { position:fixed; inset:0; display:none; padding:60px 90px; flex-direction:column; }
+  .slide.on { display:flex; animation: fadein .8s; }
+  @keyframes fadein { from{opacity:0} to{opacity:1} }
+  h1 { font-size:64px; color:#5ac8fa; margin-bottom:24px; }
+  h2 { font-size:44px; color:#5ac8fa; margin-bottom:32px; }
+  p, li { font-size:26px; line-height:1.55; color:#c7ceda; }
+  .sub { font-size:28px; color:#8b94a3; margin-bottom:36px; }
+  .num { color:#7ee787; font-weight:bold; }
+  .bad { color:#ff7b72; font-weight:bold; }
+  table { border-collapse:collapse; margin-top:24px; }
+  td,th { border:1px solid #2d3646; padding:12px 28px; font-size:24px; text-align:left; }
+  th { color:#5ac8fa; }
+  .tag { display:inline-block; background:#152238; color:#5ac8fa; border:1px solid #2d4a6b;
+         border-radius:8px; padding:6px 16px; font-size:22px; margin:6px 8px 6px 0; }
+  .step { margin:14px 0; font-size:26px; }
+  .step b { color:#7ee787; }
+  code { color:#79c0ff; font-size:24px; }
+  .foot { position:fixed; bottom:24px; left:90px; color:#5a6472; font-size:20px; }
+</style></head>
+<body>
+
+<div class="slide" data-dur="7">
+  <h1>AuditNet</h1>
+  <p class="sub">An anti-gaming audit subnet for Bittensor</p>
+  <p>Subnets pay miners through validator weights. Nothing audits the auditors.</p>
+  <p style="margin-top:24px"><span class="tag">Weight copying</span><span class="tag">Sybil rings</span><span class="tag">Emission anomalies</span></p>
+  <p style="margin-top:36px;color:#8b94a3">Bittensor Global Hackathon — Track 1: Build a Subnet — Testnet NetUID <span class="num">678</span></p>
+</div>
+
+<div class="slide" data-dur="9">
+  <h2>The attacks</h2>
+  <p class="step"><b>Weight copy:</b> lazy validator replicates another's weight vector after a lag — collects emissions without evaluating.</p>
+  <p class="step"><b>Sybil ring:</b> colluding validators submit near-identical outputs to amplify each other.</p>
+  <p class="step"><b>Spam:</b> bury one true finding among dozens of false positives — naive scoring still pays for it.</p>
+  <p class="sub" style="margin-top:40px">AuditNet = a subnet whose miners audit <i>other subnets' participants</i>, with adversarial-hardened scoring.</p>
+</div>
+
+<div class="slide" data-dur="9">
+  <h2>Architecture</h2>
+  <p class="step"><b>1.</b> Miner indexes chain data (weights, registrations, emissions) per epoch.</p>
+  <p class="step"><b>2.</b> Validator dispatches <code>AuditTask</code> over a deterministic block window.</p>
+  <p class="step"><b>3.</b> Miner runs pinned detectors → returns <code>AuditReport</code> signed ed25519.</p>
+  <p class="step"><b>4.</b> Validator verifies signature == registered hotkey, scores vs. ground truth.</p>
+  <p class="step"><b>5.</b> First arrival wins — late sybils cannot align.</p>
+  <p class="step"><b>6.</b> <code>SetWeights</code> on chain. Fully live on testnet.</p>
+</div>
+
+<div class="slide" data-dur="10">
+  <h2>Incentive design: F1 + similarity penalty</h2>
+  <table>
+    <tr><th>Persona</th><th>Score</th></tr>
+    <tr><td>honest miner</td><td class="num">1.099</td></tr>
+    <tr><td>slow honest (loses speed bonus)</td><td class="num">1.025</td></tr>
+    <tr><td>sybil ring twin (late)</td><td class="bad">0.110</td></tr>
+    <tr><td>cheater (copied report)</td><td class="bad">0.110</td></tr>
+    <tr><td>spammer (1 true + 30 false)</td><td class="bad">0.069</td></tr>
+  </table>
+  <p style="margin-top:28px">F1 harmonic mean: linear blends pay spammers <span class="bad">0.42</span> — F1 crushes them to <span class="num">0.069</span>.</p>
+</div>
+
+<div class="slide" data-dur="9">
+  <h2>Copying never taxes the victim</h2>
+  <p class="step">Two identical reports: the <b>earlier</b> keeps <span class="num">full credit</span>; the later gets <span class="bad">×0.1</span>.</p>
+  <p class="step">An attacker cannot grief an honest miner by copying them.</p>
+  <p class="step">Jaccard ≥ 0.9 over <code>(kind, accused_hotkey, evidence_ref)</code>.</p>
+  <p class="sub" style="margin-top:40px">Deterministic, version-pinned detectors — every finding is replayable and disputes are decidable.</p>
+</div>
+
+<div class="slide" data-dur="10">
+  <h2>Live on Bittensor testnet</h2>
+  <p class="step"><b>NetUID <span class="num">678</span></b> — registered with a 1.0 TAO burn.</p>
+  <p class="step">Validator + miner neurons registered on-chain (ed25519 hotkeys).</p>
+  <p class="step">Miner axon published on-chain: <code>43.156.8.94:8091</code> — signed HTTP transport.</p>
+  <p class="step">Live round: task → signed report → verification → scoring → <b>SetWeights Success</b>.</p>
+  <p class="step">Hyperparameters tuned by owner (commit-reveal off for transparent demo).</p>
+</div>
+
+<div class="slide" data-dur="10">
+  <h2>Live round transcript</h2>
+  <p style="font-size:20px;line-height:1.5;color:#9fe88f">
+[validator] task: netuid=3 blocks 8601120..8601480<br>
+[validator] axons on 678: [{'hotkey': '5H9edDNJDR...', 'ip': '43.156.8.94', 'port': 8091}]<br>
+[validator] ground truth: (empty)<br>
+&nbsp;&nbsp;report from 5H9edDNJDR: 0 findings<br>
+[validator] scores: {'5H9edDNJDR': 0.0}<br>
+[validator] SetWeights success=True Success</p>
+  <p style="margin-top:26px">Signed envelopes both ways; first arrival wins; weights on chain.</p>
+</div>
+
+<div class="slide" data-dur="8">
+  <h2>Roadmap</h2>
+  <p class="step"><b>v2:</b> per-miner evidence namespace + commit-reveal findings.</p>
+  <p class="step"><b>Multi-subnet:</b> per-target detector profiles, coverage scaling.</p>
+  <p class="step"><b>Disputes:</b> pinned detector versions make every verdict replayable by anyone.</p>
+</div>
+
+<div class="slide" data-dur="7">
+  <h1>AuditNet</h1>
+  <p class="sub">Trust, verified.</p>
+  <p style="margin-top:40px"><span class="tag">github.com/Alfonova-Node/auditnet</span><span class="tag">NetUID 678</span></p>
+  <p style="margin-top:36px;color:#8b94a3">Thank you — Bittensor Global Hackathon, Track 1</p>
+</div>
+
+<script>
+const slides = [...document.querySelectorAll('.slide')];
+let i = 0;
+function show(n){ slides.forEach(s=>s.classList.remove('on')); slides[n].classList.add('on');
+  setTimeout(()=>{ i=(n+1)%slides.length; show(i); }, (+slides[n].dataset.dur)*1000); }
+const q = new URLSearchParams(location.search).get('slide');
+if (q !== null) { const n = Math.min(+q, slides.length-1); slides[n].classList.add('on'); }
+else show(0);
+</script>
+</body></html>
